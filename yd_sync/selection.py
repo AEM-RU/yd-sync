@@ -38,10 +38,8 @@ def glob(name: str) -> str:
     return re.sub(r"[\[\]*?{}\\]", lambda m: "[" + ("\\" if m.group() == "\\" else "") + m.group() + "]", name)
 
 
-def selector(cfg: dict):
-    """Функция: отмечен ли узел — с учётом состояния всех папок над ним."""
-    tree = cfg.get("tree") or {}
-
+def _marked(tree: dict):
+    """Функция «отмечен ли узел» для конкретного дерева (состояние папок над ним учтено)."""
     def marked(path: str) -> bool:
         node = path
         while node:
@@ -51,6 +49,26 @@ def selector(cfg: dict):
         return tree.get(WHOLE) is True
 
     return marked
+
+
+def selector(cfg: dict):
+    """Функция: отмечен ли узел — с учётом состояния всех папок над ним."""
+    return _marked(cfg.get("tree") or {})
+
+
+def unmarked_between(old_tree: dict, new_tree: dict) -> list[str]:
+    """Пути, отмеченные в старом дереве и не отмеченные в новом, — самые верхние из снятых.
+
+    Потомки снятого родителя не возвращаются: убирается весь путь целиком. Пустой путь —
+    был снят «Весь Диск».
+    """
+    was, now = _marked(old_tree or {}), _marked(new_tree or {})
+    nodes = set(known_nodes(old_tree or {})) | set(known_nodes(new_tree or {})) | {WHOLE}
+    top: list[str] = []
+    for path in sorted((p for p in nodes if was(p) and not now(p)), key=depth):
+        if not any(path == q or path.startswith(q + "/") for q in top):
+            top.append(path)
+    return top
 
 
 def known_nodes(tree: dict) -> list[str]:

@@ -15,10 +15,10 @@
 """
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import threading
+import time
 
 from PySide6.QtCore import QObject, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPalette, QPen, QPolygonF
@@ -122,55 +122,52 @@ def local_entries(root: str, rel: str) -> dict[str, str]:
 
 
 def cloud_entries(rclone: str, remote: str, rel: str, prefix: str = "") -> dict[str, str] | None:
-    """То же в облаке. None — облако не ответило; папки в облаке нет — пусто."""
+    """То же в облаке. None — облако не ответило; папки в облаке нет — пусто.
+
+    Пока идёт проход, Яндекс ограничивает и лишние запросы (429) — поэтому до трёх попыток."""
     path = f"{prefix}/{rel}" if prefix and rel else (prefix or rel)
-    try:
-        out = subprocess.run(
-            [rclone, *connect.NET, "lsjson", f"{remote}:{path}", "--max-depth", "1",
-             "--no-modtime", "--no-mimetype"],
-            capture_output=True, text=True, errors="replace", timeout=240, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if out.returncode != 0:
-        missing = ("not found" in out.stderr.lower(), "didn't find directory" in out.stderr.lower())
-        return {} if any(missing) else None
-    found = {}
-    for entry in _json_items(out.stdout):       # rclone отдаёт либо массив JSON, либо по записи в строке
-        name = str(entry.get("Name") or "")
-        if name and not name.startswith("."):
-            found[name] = "dir" if entry.get("IsDir") else "file"
-    return found
-
-
-def _json_items(text: str):
-    """Словари из вывода rclone: массив JSON или по записи в строке — без загрузки всего в память."""
-    decoder = json.JSONDecoder()
-    pos = 0
-    while pos < len(text):
-        while pos < len(text) and text[pos] in " \r\n\t,[]":
-            pos += 1
+    last = None
+    for attempt in range(3):
         try:
-            item, pos = decoder.raw_decode(text, pos)
-        except ValueError:
-            break
-        if isinstance(item, dict):
-            yield item
+            out = subprocess.run(
+                [rclone, *connect.NET, "lsjson", f"{remote}:{path}", "--max-depth", "1",
+                 "--no-modtime", "--no-mimetype"],
+                capture_output=True, text=True, errors="replace", timeout=240, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if out.returncode == 0:
+            found = {}
+            for entry in common.json_items(out.stdout):  # rclone отдаёт либо массив JSON, либо по записи в строке
+                name = str(entry.get("Name") or "")
+                if name and not name.startswith("."):
+                    found[name] = "dir" if entry.get("IsDir") else "file"
+            return found
+        last = out.stderr
+        low = last.lower()
+        if "not found" in low or "didn't find directory" in low:
+            return {}                    # папки в облаке нет — это ответ, а не сбой
+        if attempt < 2:
+            time.sleep(1.5)
+    return None
 
 
 def list_entries(rclone: str, remote: str, root: str, rel: str, prefix: str = "") -> tuple[dict, str]:
-    """Сложить вместе содержимое папки на компьютере и в облаке: имя -> (вид, где есть)."""
+    """Сложить вместе содержимое папки на компьютере и в облаке: имя -> (вид, где есть).
+
+    Если облако не ответило, записи помечаются «offline»: о том, что в облаке, ничего
+    утверждать нельзя — ни «есть», ни «нет»."""
     local = local_entries(root, rel)
     cloud = cloud_entries(rclone, remote, rel, prefix)
-    note = ""
     if cloud is None:
-        cloud, note = {}, "Облако не отвечает — показываю только то, что есть на компьютере."
+        return {name: (kind, "offline") for name, kind in local.items()}, \
+            "Облако не отвечает — показываю только то, что есть на компьютере."
     entries = {name: (kind, "local") for name, kind in local.items()}
     for name, kind in cloud.items():
         if name in entries:
             entries[name] = (entries[name][0], "both")
         else:
             entries[name] = (kind, "cloud")
-    return entries, note
+    return entries, ""
 
 
 def selection_summary(cfg: dict) -> str:
@@ -201,6 +198,12 @@ class SelectionTree(QTreeWidget):
     COL_NAME, COL_PERIOD, COL_SIZE, COL_LAST, COL_STATE = range(5)
     CLOUD_ONLY = "есть только в облаке"
     CLOUD_HINT = "Скачается на компьютер, когда включите галочку."
+    LOCAL_ONLY = "есть только на компьютере"
+    LOCAL_HINT = "В облаке этого нет: с галочкой загрузится в облако при синхронизации."
+    OFFLINE_HINT = "Облако не ответило, когда папку читали. Нажмите «Обновить», чтобы перечитать."
+    UNMARKED = "не отмечено — лежит на компьютере"
+    UNMARKED_HINT = ("Копия будет убрана с компьютера при синхронизации, в облаке останется. "
+                     "Файлы, которых в облаке нет, останутся на компьютере.")
 
     def __init__(self, cfg: dict, parent=None):
         super().__init__(parent)
@@ -513,6 +516,7 @@ class SelectionTree(QTreeWidget):
         sizes = (common.read_json(common.SIZES_FILE).get("folders") or {})
         phase = st.get("phase") or ""
         muted = QBrush(QColor(colors["muted"]))
+        marked = selection.selector(self.cfg)
 
         def walk(item: QTreeWidgetItem) -> None:
             if item.data(0, KIND) == "holder":
@@ -524,25 +528,39 @@ class SelectionTree(QTreeWidget):
                     self.removeItemWidget(item, self.COL_PERIOD)
                 item.setText(self.COL_SIZE, "")
                 item.setText(self.COL_LAST, "")
-                cloud_only = item.data(0, WHERE) == "cloud"
-                item.setText(self.COL_STATE, self.CLOUD_ONLY if cloud_only else "")
+                where = item.data(0, WHERE)
+                path = item.data(0, PATH)
+                if where == "cloud":
+                    text, hint = self.CLOUD_ONLY, self.CLOUD_HINT
+                elif where == "offline":
+                    text, hint = "", self.OFFLINE_HINT     # о содержимом облака утверждать нельзя
+                elif where == "local":
+                    text, hint = self.LOCAL_ONLY, self.LOCAL_HINT
+                elif path and not marked(path):            # копия и там, и там, а галочки нет
+                    text, hint = self.UNMARKED, self.UNMARKED_HINT
+                else:
+                    text, hint = "", ""
+                item.setText(self.COL_STATE, text)
                 item.setForeground(self.COL_STATE, muted)
-                item.setToolTip(self.COL_STATE, self.CLOUD_HINT if cloud_only else "")
+                item.setToolTip(self.COL_STATE, hint)
             else:
                 loose = units[key]["kind"] == "files"
                 if combo is None:
                     combo = _Combo()
-                    for minutes in self.cfg.get("intervals", [5, 15, 30, 60]):
+                    for minutes in self.cfg.get("intervals") or [5, 15, 30, 60, 360, 1440, 10080]:
                         combo.addItem(period_label(int(minutes)), int(minutes))
                     combo.currentIndexChanged.connect(
                         lambda index, k=key, c=combo: self.period_changed.emit(k, int(c.itemData(index))))
-                    combo.setToolTip("Как часто проверять изменения")
                     combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)     # колесо и клавиши — дереву
                     self.setItemWidget(item, self.COL_PERIOD, combo)
                 combo.blockSignals(True)
                 index = combo.findData(common.folder_settings(self.cfg, key)["interval_min"])
                 combo.setCurrentIndex(index if index >= 0 else 0)
                 combo.blockSignals(False)
+                # Период всегда относится к строке-владельцу: на вершине это «отдельные файлы
+                # в корне» (или весь Диск, если он отмечен) — а не «какой-то общий период».
+                combo.setToolTip(f"Как часто проверять изменения в «{units[key]['title']}». "
+                                 "Период у каждой строки свой — этот ничего не перезатирает.")
                 size = sizes.get(key)
                 rec = folders.get(key) or {}
                 text, color = unit_state(rec, phase, key, loose)
@@ -576,7 +594,7 @@ class SelectionTree(QTreeWidget):
 
 
 def period_label(minutes: int) -> str:
-    return f"каждые {minutes} мин" if minutes < 60 else f"каждые {minutes // 60} ч"
+    return common.period_label(minutes)
 
 
 def _first_upper(text: str) -> str:

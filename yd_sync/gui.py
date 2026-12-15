@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import common, engine, icons, selection, theme, tree, wizard
+from . import common, engine, icons, prune, selection, theme, tree, wizard
 from .widgets import AskDialog, Switch, ask, block, hline, muted_label, row, set_elided_text, tell
 
 POLL_MS = 4000
@@ -54,6 +54,8 @@ def running_text(st: dict, titles: dict, files: dict) -> str:
         return f"{text} (изменено: {common.fmt_files(changed)})"
     if kind == "check":
         return "Проверяю связь с Яндекс.Диском" + since
+    if kind == "prune":
+        return f"Убираю с компьютера: {key}" + since
     return "Работаю…"
 
 
@@ -123,6 +125,9 @@ def compute_status(st: dict, units: dict) -> dict:
 
     resync_keys, resync = needing("needs_resync")
     confirm_keys, confirm = needing("needs_confirm")
+    sweep_info = st.get("sweep") if isinstance(st.get("sweep"), dict) else {}
+    sweep = [str(name) for name in sweep_info.get("names") or []]
+    sweep_ok = bool(sweep_info.get("ok")) or common.SWEEP_OK_FLAG.exists()
 
     def listed(names: list[str]) -> str:
         return ", ".join(names[:2]) + ("…" if len(names) > 2 else "")
@@ -134,7 +139,8 @@ def compute_status(st: dict, units: dict) -> dict:
             synced += f" · {last['brief']}"
     out = {"paused": paused, "configured": bool(units.get("configured", True)),
            "needs_resync": bool(resync_keys), "resync_keys": resync_keys,
-           "resync_names": resync, "confirm_keys": confirm_keys, "confirm_names": confirm}
+           "resync_names": resync, "confirm_keys": confirm_keys, "confirm_names": confirm,
+           "sweep_names": sweep, "sweep_ok": sweep_ok}
 
     if not out["configured"]:
         return out | {"key": "idle", "title": "Программа ещё не настроена",
@@ -146,6 +152,16 @@ def compute_status(st: dict, units: dict) -> dict:
         return out | {"key": "error", "title": "Нужно подтвердить удаление",
                       "sub": f"В «{listed(confirm)}» файлов стало намного меньше — на всякий случай ничего "
                              "не удалено. Если это правильно, нажмите «Всё верно, продолжить»."}
+    if sweep_ok:
+        return out | {"key": "error", "title": "Убираю с компьютера",
+                      "sub": f"«{listed(sweep)}» убираются по вашему подтверждению — по 3 записи за "
+                             "проход; что уже убрано, видно в «Истории». Кнопка неактивна, пока эта "
+                             "разница не устранена, и исчезнет вместе с ней."}
+    if sweep:
+        return out | {"key": "error", "title": "Нужно подтвердить уборку с компьютера",
+                      "sub": f"«{listed(sweep)}» не отмечены галочкой, но копии их есть в облаке "
+                             "(в дереве — «не отмечено — лежит на компьютере»). Нажмите «Убрать "
+                             "с компьютера» — копии будут убраны с компьютера, в облаке останутся."}
     if resync_keys:
         return out | {"key": "error", "title": "Нужно пересинхронизировать",
                       "sub": f"«{listed(resync)}»: нажмите «Пересинхронизировать» — файлы не пропадут."}
@@ -245,7 +261,8 @@ class HistoryPage(QWidget):
             "удаляются сами.")
     ACTIONS = ("Настройки изменены", "Настройки обновлены", "Исключения из", "Пользователь подтвердил",
                "Запрошена пересинхронизация", "Синхронизация отключена", "Синхронизация включена",
-               "Вход ", "Резервная копия")
+               "Вход ", "Резервная копия", "Убрано с компьютера", "Убираю с компьютера",
+               "Остались на компьютере", "Нашёл на компьютере без галочки", "Хранить только в облаке")
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -624,6 +641,8 @@ class MainWindow(QMainWindow):
         self.gui = gui
         self.unit_keys: list[str] = []
         self.tree_note = ""
+        self._seen_finished: str | None = None   # конец последнего увиденного прохода
+        self._sweep_seen: tuple = ()             # какие кандидаты уборки были в прошлый раз
         self.setWindowTitle(common.TITLE)
         self.setWindowIcon(gui.icons["ok"])
         self.setMinimumSize(980, 560)
@@ -675,7 +694,9 @@ class MainWindow(QMainWindow):
         self.btn_resync = QPushButton("Пересинхронизировать")
         self.btn_resync.clicked.connect(self.gui.resync_now)
         self.btn_confirm = QPushButton("Всё верно, продолжить")
-        self.btn_confirm.clicked.connect(self.gui.confirm_loss)
+        self.btn_confirm.setToolTip("Подтверждение массового действия: без него ничего не удаляется.")
+        self.btn_confirm.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips)   # подсказка и у неактивной кнопки
+        self.btn_confirm.clicked.connect(self.gui.confirm_pending)
         self.btn_open = QPushButton("Открыть папку")
         self.btn_open.clicked.connect(self._open_selected)
         self.btn_setup = QPushButton("Настроить")
@@ -786,7 +807,27 @@ class MainWindow(QMainWindow):
         self.btn_pause.setToolTip(ON_HINT if status["paused"] else OFF_HINT)
         self.btn_setup.setVisible(not configured)
         self.btn_resync.setVisible(bool(status.get("resync_names")))
-        self.btn_confirm.setVisible(bool(status.get("confirm_names")))
+        confirm_pending = bool(status.get("confirm_names"))
+        sweep_names = status.get("sweep_names") or []
+        sweep_ok = bool(status.get("sweep_ok"))
+        self.btn_confirm.setVisible(confirm_pending or sweep_ok or bool(sweep_names))
+        self.btn_confirm.setEnabled(not sweep_ok)    # подтверждено — кнопка неактивна до конца разницы
+        if confirm_pending:
+            self.btn_confirm.setText("Всё верно, продолжить")
+            self.btn_confirm.setToolTip("Файлов в отмеченных строках стало намного меньше: подтверждаете, "
+                                        "что это правильно, — и удаление заканчивается (и в облаке тоже).")
+        elif sweep_ok:
+            self.btn_confirm.setText("Убрать с компьютера")
+            self.btn_confirm.setToolTip("Уже подтверждено: записи убираются по 3 за проход; прогресс — "
+                                        "в «Истории синхронизации». Кнопка неактивна, пока разница "
+                                        "«на компьютере есть, но не отмечено» не устранена, и исчезнет "
+                                        "вместе с ней.")
+        else:
+            self.btn_confirm.setText("Убрать с компьютера")
+            self.btn_confirm.setToolTip("Эти записи лежат на компьютере без галочки, а копии их есть "
+                                        "в облаке (в дереве — «не отмечено — лежит на компьютере»). "
+                                        "Подтверждение разрешит убрать их копии с компьютера; в облаке "
+                                        "всё останется, а файлы без копии в облаке останутся и на компьютере.")
 
         cfg = self.gui.cfg
         if self.tree.root != (cfg.get("root") or ""):      # сменили папку Диска — дерево заново
@@ -797,6 +838,15 @@ class MainWindow(QMainWindow):
         if keys != self.unit_keys:                        # выбор изменился не через это окно
             self.unit_keys = keys
             self.tree.sync_states()
+        # Проход закончился (или уборка с компьютера продвинулась) — перечитать раскрытые папки
+        # сам: пометки «есть только в облаке» и «не отмечено» обновляются без нажатия «Обновить».
+        last = st.get("last_run") or {}
+        finished = last.get("finished")
+        sweep_paths = tuple((st.get("sweep") or {}).get("paths") or [])
+        if self._seen_finished is not None and not st.get("running") \
+                and (finished != self._seen_finished or sweep_paths != self._sweep_seen):
+            self.tree.refresh_open()
+        self._seen_finished, self._sweep_seen = finished, sweep_paths
         self.tree.show_info(st)                           # само дерево не перечитывается
         self._summary()
         self.history.refresh()
@@ -949,6 +999,36 @@ class Gui:
         self.window.btn_account.setText(f"Аккаунт: {describe_account(info)}")
         if self.settings is not None:
             self.settings.show_account(info)
+        self._check_account(info)
+
+    def _check_account(self, info: dict) -> None:
+        """Вход по-новому: тот же аккаунт — схема папок и прежняя сверка сохраняются, ничего
+        не пересчитывается. Другой аккаунт — прежняя сверка относилась к другому облаку:
+        отмеченное остаётся, но всё оно сверится с облаком заново, с самого начала."""
+        login = info.get("login")
+        if not login or login == self.cfg.get("account"):
+            return
+        saved = self.cfg.get("account")
+        self.cfg["account"] = login
+        common.save_config(self.cfg)
+        if not saved:
+            common.log(f"Запомнен аккаунт: {login}")       # первый вход — только запомнить
+            return
+        common.log(f"Аккаунт сменился: {saved} → {login} — отмеченное сохранено, сверка начнётся заново")
+        tell(self, self.window, "error",
+             f"Вошёл другой аккаунт: {saved} → {login}.\n\n"
+             "Отмеченные папки и файлы сохранены, но прежняя сверка относилась к другому аккаунту — "
+             "все отмеченные строки сверятся с облаком заново. Первая сверка может идти долго.")
+        if (self.status or {}).get("key") == "sync":
+            self.reset_pending = True      # движок перепишет state.json в конце прохода — сбросим после
+        else:
+            self.reset_sync_state(f"аккаунт = {login}")
+        try:
+            common.SIZES_FILE.unlink()
+        except OSError:
+            pass
+        self.start_size_worker()
+        self.poll()
 
     def reload_account(self) -> None:
         """Справка об аккаунте устарела (сменились аккаунт или папка) — узнать заново."""
@@ -978,13 +1058,13 @@ class Gui:
         if self.settings is not None:
             self.settings.connection_checked(ok, text)
 
-    def reset_sync_state(self) -> None:
-        """После смены папки Диска — сверить всё заново, начиная с начальной даты."""
+    def reset_sync_state(self, why: str = "") -> None:
+        """После смены папки Диска (или аккаунта) — сверить всё заново, начиная с начальной даты."""
         state = common.load_state()
-        state["folders"] = {}             # прежние даты и счётчики относились к другой папке
+        state["folders"] = {}             # прежние даты и счётчики относились к другому облаку
         state.pop("last_run", None)
         common.save_state(state)
-        common.log(f"Настройки изменены: папка Диска = {self.cfg['root']} — сверка начнётся заново")
+        common.log("Настройки изменены: " + (why or f"папка Диска = {self.cfg['root']}") + " — сверка начнётся заново")
 
     # ------------------------------------------------------------ действия
 
@@ -1015,7 +1095,15 @@ class Gui:
         if not backup_ok:
             self.warn("Резервная копия не получилась", "Синхронизация всё равно запущена.")
 
-    def confirm_loss(self, _checked: bool = False) -> None:
+    def confirm_pending(self, _checked: bool = False) -> None:
+        """Кнопка подтверждения: массовое удаление в синхронизации или уборка с компьютера."""
+        status = self.status or {}
+        if status.get("confirm_keys"):
+            self.confirm_loss()
+        elif status.get("sweep_names") and not status.get("sweep_ok"):
+            self.confirm_sweep()
+
+    def confirm_loss(self) -> None:
         """«Всё верно, продолжить»: пользователь подтвердил, что массовое удаление — не ошибка."""
         status = self.status or {}
         keys, names = status.get("confirm_keys") or [], status.get("confirm_names") or []
@@ -1035,6 +1123,35 @@ class Gui:
         common.save_state(st)
         common.log(f"Пользователь подтвердил удаление: {', '.join(keys)}")
         self._start_engine()
+
+    def confirm_sweep(self) -> None:
+        """«Убрать с компьютера»: папки без галочки, копии которых есть в облаке, будут убраны.
+
+        Подтверждение пишется в файл-команду — его прочтёт ближайший проход, даже если
+        сейчас идёт другой (проходы идут почти подряд, ждать свободного момента не надо).
+        """
+        status = self.status or {}
+        names = status.get("sweep_names") or []
+        if status.get("sweep_ok") or not names:
+            return
+        listed = ", ".join(names[:4]) + ("…" if len(names) > 4 else "")
+        busy = status.get("key") == "sync"
+        if not ask(self, self.parent(), "sync",
+                   f"Убрать с компьютера (хранить только в облаке):\n{listed}?\n\n"
+                   "Эти папки не отмечены галочкой, а копии их есть в облаке. С компьютера они будут "
+                   "убраны, в облаке останутся. Файлы, которых в облаке нет, останутся на компьютере — "
+                   "об этом будет запись в «Истории»."
+                   + ("\n\nДвижок сейчас занят проходом — уборка пойдёт в начале ближайшего прохода."
+                      if busy else ""),
+                   ok="Убрать с компьютера"):
+            return
+        common.ensure_dirs()
+        common.SWEEP_OK_FLAG.touch()
+        common.log("Пользователь подтвердил уборку с компьютера: " + ", ".join(names))
+        if busy:
+            self.poll()                  # движок занят: флаг прочтёт ближайший проход сам
+        else:
+            self._start_engine()
 
     BACKUP_FILES, BACKUP_BYTES = 5000, 2 * 1024 ** 3     # папки больше этого не копируем
 
@@ -1128,12 +1245,12 @@ class Gui:
         common.save_config(cfg)
         self.cfg = cfg
         common.log("Настройки изменены: " + ("мастер подключения" if fresh else "что синхронизировать"))
+        self.reload_account()                  # свежая справка об аккаунте: заодно заметит смену аккаунта
         if root_changed:
             if (self.status or {}).get("key") == "sync":
                 self.reset_pending = True      # движок перепишет state.json в конце прохода — сбросим после
             else:
                 self.reset_sync_state()
-            self.reload_account()
             try:
                 common.SIZES_FILE.unlink()
             except OSError:
@@ -1167,9 +1284,23 @@ class Gui:
         """Кнопка «Применить»: перенести накопленные правки дерева в настройки и пересверить изменившееся.
 
         Снять галочку и снова поставить — способ начать для папки заново, поэтому изменившиеся
-        строки сверяются с облаком ещё раз.
+        строки сверяются с облаком ещё раз. Снятые галочки означают «хранить только в облаке»:
+        свежие версии сначала уедут в облако, затем локальные копии будут убраны (prune.py) —
+        для снятых путей спрашиваем подтверждение.
         """
-        self.window.tree.apply_pending()
+        widget = self.window.tree
+        old_tree = dict(self.cfg.get("tree") or {})
+        unmarked = selection.unmarked_between(old_tree, widget.preview_cfg.get("tree") or {})
+        owners: dict[str, dict | None] = {}
+        backup_ok = True
+        if unmarked:
+            if not ask(self, self.parent(), "sync", self._unmount_text(unmarked),
+                       ok="Убрать с компьютера"):
+                return
+            owners = prune.owners({**self.cfg, "tree": old_tree}, unmarked)
+            keys = sorted({unit["key"] for unit in owners.values() if unit})
+            backup_ok = self.backup_units(keys)      # небольшие папки — на всякий случай в домашнюю
+        widget.apply_pending()
         after = self._shape(self.cfg)
         changed = [key for key in after if key not in self.shape or self.shape[key] != after[key]]
         self.shape = after
@@ -1177,7 +1308,23 @@ class Gui:
         common.log("Настройки изменены: что синхронизировать"
                    + (f" (заново сверить: {', '.join(changed)})" if changed else ""))
         self._request_resync(changed)
+        if unmarked:
+            prune.add(prune.entries_from_owners(owners))
+            self._start_engine()                     # пусть уборка начнётся сразу, не дожидаясь таймера
+            if not backup_ok:
+                self.warn("Резервная копия не получилась", "Уборка с компьютера всё равно запущена.")
         self.poll()
+
+    @staticmethod
+    def _unmount_text(unmarked: list[str]) -> str:
+        """Вопрос для снятых галочек: что будет убрано с компьютера и что при этом защищено."""
+        listed = ", ".join(prune.display(path) for path in unmarked[:6])
+        if len(unmarked) > 6:
+            listed += f" (и ещё {len(unmarked) - 6})"
+        return (f"Убрать с компьютера (хранить только в облаке):\n{listed}?\n\n"
+                "Свежие версии сначала загрузятся в облако (это может занять время), затем локальные "
+                "копии будут удалены. В облаке ничего не удалится. Файлы, которых в облаке нет или "
+                "чьи версии в облаке другие, останутся на компьютере — об этом будет запись в «Истории».")
 
     def set_interval(self, key: str, minutes: int) -> None:
         """В строке дерева выбрали период."""

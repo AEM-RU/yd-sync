@@ -33,7 +33,7 @@ def main(argv=None) -> int:
         settings = common.folder_settings(cfg, key)
         rec = (st.get("folders") or {}).get(key) or {}
         minutes = settings["interval_min"]
-        period = f"{minutes} мин" if minutes < 60 else f"{minutes // 60} ч"
+        period = common.period_label(minutes)
         state = rec.get("message") or "ещё не синхронизировалась"
         if rec.get("ok") is False:
             state = "ОШИБКА: " + state

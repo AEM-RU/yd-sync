@@ -10,6 +10,8 @@
     меньше чем на MODIFY_WINDOW, считаются одинаковыми: такие файлы сверка не читает.
   * Если за проход в единице должно исчезнуть больше половины файлов, rclone останавливается,
     а окно просит подтвердить («Всё верно, продолжить»).
+  * Снятые галочки («хранить только в облаке») и записи без галочки, у которых есть копия
+    в облаке, убираются с компьютера (prune.py) — в облаке при этом ничего не удаляется.
 Движок запускается systemd-таймером каждые 5 минут и сам решает, каким единицам пора.
 """
 from __future__ import annotations
@@ -27,7 +29,7 @@ import threading
 import traceback
 from pathlib import Path
 
-from . import common, selection
+from . import common, prune, selection
 
 TICK_SEC = 300            # как часто systemd запускает движок (yd-sync.timer)
 PROGRESS_SEC = 3          # как часто движок сообщает в окно, сколько файлов уже изменено
@@ -54,9 +56,7 @@ RCLONE_OPTS = [
 
 
 def safe_name(name: str) -> str:
-    digest = hashlib.md5(name.encode("utf-8")).hexdigest()[:8]
-    plain = re.sub(r"[^\w-]+", "_", name, flags=re.ASCII).strip("_") or "folder"
-    return f"{plain}-{digest}"
+    return common.safe_name(name)
 
 
 def read_stats(path: Path, dry_run: bool) -> dict:
@@ -155,6 +155,8 @@ class Engine:
         self.skip_net_check = skip_net_check
         self.rclone_bin = cfg.get("rclone") or "rclone"
         self.remote = cfg["remote"]
+        self.net = NET                              # быстрые опции rclone — доступны и помощникам
+        self.modify_window = MODIFY_WINDOW          # и допуск по дате файла — тоже
         # Префикс пути в облаке. В настоящей работе пуст (папки лежат в корне Диска);
         # заполнен только в испытаниях на песочнице, чтобы тесты не задевали настоящий Диск.
         prefix = str(cfg.get("remote_prefix") or "").strip("/")
@@ -277,20 +279,21 @@ class Engine:
 
     # ------------------------------------------------------------ шаги прохода
 
-    def check_remote(self) -> bool:
+    def check_remote(self) -> set[str] | None:
+        """Верхний уровень облака: имена записей. None — Яндекс.Диск не ответил."""
         try:
             r = subprocess.run(
-                [self.rclone_bin, "lsd", f"{self.remote}:{self.prefix}", "--max-depth", "1",
-                 "--contimeout", "15s", "--timeout", "25s", "--retries", "1",
-                 "--low-level-retries", "2", "--log-level", "ERROR"],
+                [self.rclone_bin, *NET, "lsjson", f"{self.remote}:{self.prefix}", "--max-depth", "1",
+                 "--no-modtime", "--no-mimetype", "--contimeout", "15s", "--timeout", "25s",
+                 "--retries", "1", "--log-level", "ERROR"],
                 capture_output=True, text=True, errors="replace", timeout=120)
         except (OSError, subprocess.SubprocessError) as exc:
             self.problems.append(f"Не получилось обратиться к Яндекс.Диску: {exc}")
-            return False
+            return None
         if r.returncode != 0:
             self.problems.append(friendly_error([r.stderr], "Нет связи с Яндекс.Диском"))
-            return False
-        return True
+            return None
+        return {str(item.get("Name") or "") for item in common.json_items(r.stdout) if item.get("Name")}
 
     @staticmethod
     def _empty_local(folder: Path) -> bool:
@@ -309,6 +312,61 @@ class Engine:
         except (OSError, subprocess.SubprocessError):
             return None
         return len(out.strip()) <= 2                 # пустой массив «[]» или пустой вывод
+
+    # ------------------------------------------------------------ убрать с компьютера
+
+    PRUNE_PER_PASS = 3       # сколько записей очереди уборки разбирать за один проход
+
+    def handle_prune(self, st: dict, cloud_top: set[str] | None) -> None:
+        """«Хранить только в облаке» (prune.py): автосбор записей без галочки и очередь снятых."""
+        if not self.cfg.get("root"):
+            return
+        self.sweep(st, cloud_top)            # сначала сбор: подтверждение встаёт в очередь
+        prune.process_queue(self, st)
+
+    def sweep(self, st: dict, cloud_top: set[str] | None) -> None:
+        """Записи на компьютере без галочки, у которых есть копия в облаке, — убрать с компьютера.
+
+        Чего в облаке нет, сбор не трогает: иначе пропала бы единственная копия. Отмеченное
+        галочкой не трогается никогда. После подтверждения из окна (файл-команда) уборка идёт
+        до конца: все кандидаты встают в очередь и разбираются по PRUNE_PER_PASS за проход,
+        пока кандидаты не кончатся, — тогда пометка снимается и кнопка исчезает из окна до
+        появления новой разницы. Записи, где убирать нечего (копий в облаке нет или версии
+        другие), помечаются «застрявшими» и сами больше не повторяются. Свежее в облако при
+        этом не заливается: безгалочные папки могли быть не отмечены нарочно.
+        """
+        if cloud_top is None:
+            return
+        st_sweep = st.get("sweep") if isinstance(st.get("sweep"), dict) else {}
+        candidates = prune.sweep_candidates(self.cfg, cloud_top, skip=set(st_sweep.get("stuck") or []))
+        fresh = common.take_flag(common.SWEEP_OK_FLAG)
+        armed = bool(st_sweep.get("ok")) or fresh
+        if self.dry_run:
+            if candidates:
+                self.notes.append("убрать с компьютера (хранить только в облаке): "
+                                  + ", ".join(candidates) + " — ждёт подтверждения в окне")
+            return
+        if not candidates:
+            if st_sweep or "sweep_ok" in st:   # разница устранена — пометка снята, кнопка исчезнет
+                st.pop("sweep", None)
+                st.pop("sweep_ok", None)
+                common.save_state(st)
+            return
+        if armed:
+            prune.add([{"path": name, "sweep": True} for name in candidates])
+            st["sweep"] = {"paths": candidates, "names": candidates, "ok": True,
+                           "stuck": list(st_sweep.get("stuck") or [])}
+            common.save_state(st)
+            if fresh:                          # само подтверждение — одна запись в историю
+                tail = f" (и ещё {len(candidates) - 5})" if len(candidates) > 5 else ""
+                self.notes.append("убираю с компьютера: " + ", ".join(candidates[:5]) + tail)
+                common.log("Убираю с компьютера (галочки нет, копия есть в облаке): "
+                           + ", ".join(candidates))
+        elif (st_sweep.get("paths") or []) != candidates:
+            st["sweep"] = {"paths": candidates, "names": candidates}
+            common.save_state(st)
+            common.log("Нашёл на компьютере без галочки: " + ", ".join(candidates)
+                       + " — после подтверждения в окне уберу их с компьютера (в облаке останется)")
 
     def sync_row(self, st: dict, row: dict) -> None:
         """Единица работы — папка или отдельные файлы — в обе стороны (rclone bisync)."""
@@ -435,6 +493,7 @@ class Engine:
         st.update(running=True, started=result["started"], phase="check")
         common.save_state(st)
         crashed = False
+        top: set[str] | None = None                     # верхний уровень облака (для автосбора)
         try:
             if not self.cfg.get("root"):
                 self.problems.append("Программа ещё не настроена: откройте окно и пройдите мастер")
@@ -445,7 +504,8 @@ class Engine:
                 self.problems.append("Папка Диска на компьютере пуста — возможно, отключился диск. "
                                      "Ничего не делаю (если она и правда пуста, запустите в терминале "
                                      "yd-sync run --force)")
-            elif self.skip_net_check or self.check_remote():
+            elif self.skip_net_check or (top := self.check_remote()) is not None:
+                self.handle_prune(st, top)
                 for row in self.plan():
                     if self.stop_requested:
                         break

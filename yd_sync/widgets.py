@@ -194,6 +194,8 @@ class AskDialog(QDialog):
         layout.setSpacing(18)
         layout.addLayout(grid)
         layout.addLayout(buttons)
+        self.setFixedSize(self.sizeHint())   # размер по содержимому: композитор не растянет и
+                                             # мышью не перетянешь — вёрстка не ломается
 
 
 def ask(gui, parent: QWidget | None, icon: str, text: str, ok: str = "Да") -> bool:

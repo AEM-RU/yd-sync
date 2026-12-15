@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -32,6 +33,7 @@ LOG_FILE = HOME / "yd-sync.log"
 ENGINE_LOCK = CACHE_DIR / "engine.lock"
 RUN_NOW_FLAG = CACHE_DIR / "run-now"
 RESYNC_FLAG = CACHE_DIR / "resync"
+SWEEP_OK_FLAG = CACHE_DIR / "sweep-ok"     # подтверждение уборки с компьютера (см. prune.py)
 
 SERVICE = "yd-sync.service"
 TIMER = "yd-sync.timer"
@@ -54,7 +56,7 @@ def default_config() -> dict:
         "remote": REMOTE,
         "rclone": "rclone",
         "default_interval": 15,
-        "intervals": [5, 15, 30, 60],
+        "intervals": [5, 15, 30, 60, 360, 1440, 10080],   # минуты: 5/15/30 мин, 1 ч, 6 ч, 24 ч, 7 дней
         "tree": {},                    # что отмечено галочками в дереве главного окна (см. selection.py)
         "folders": {},                 # период по строкам синхронизации (вкл/выкл — это галочка)
         "gui": {"close_to_tray": True, "start_minimized": True, "autostart": True,
@@ -110,7 +112,10 @@ def load_config() -> dict:
             write_json(CONFIG_FILE, saved)
         except Exception:  # noqa: BLE001 — обновление не должно мешать программе работать
             log("Не получилось обновить настройки:\n" + traceback.format_exc())
-    return _merge(default_config(), saved)
+    cfg = _merge(default_config(), saved)
+    # Периоды — фиксированный набор программы: новые значения появляются и в старых настройках.
+    cfg["intervals"] = sorted({*default_config()["intervals"], *(cfg.get("intervals") or [])})
+    return cfg
 
 
 def _upgrade(old: dict) -> dict:
@@ -310,6 +315,17 @@ def clock(value) -> str:
     return datetime.fromtimestamp(ts).strftime("%H:%M") if ts is not None else ""
 
 
+def period_label(minutes: int) -> str:
+    """Период по-человечески: «каждые 15 мин», «каждые 6 часов», «каждые 24 часа», «каждые 7 дней»."""
+    if minutes < 60:
+        return f"каждые {minutes} мин"
+    if minutes <= 1440:
+        hours = minutes // 60
+        return "каждый час" if hours == 1 else f"каждые {hours} {plural(hours, 'час', 'часа', 'часов')}"
+    days = minutes // 1440
+    return "каждый день" if days == 1 else f"каждые {days} {plural(days, 'день', 'дня', 'дней')}"
+
+
 def fmt_duration(seconds: float) -> str:
     seconds = int(max(0, seconds))
     if seconds < 60:
@@ -483,6 +499,28 @@ def tail(path: Path, lines: int) -> str:
             return "".join(f.readlines()[-lines:])
     except OSError:
         return ""
+
+
+def json_items(text: str):
+    """Словари из вывода rclone lsjson: массив JSON или по записи в строке — без загрузки всего в память."""
+    decoder = json.JSONDecoder()
+    pos = 0
+    while pos < len(text):
+        while pos < len(text) and text[pos] in " \r\n\t,[]":
+            pos += 1
+        try:
+            item, pos = decoder.raw_decode(text, pos)
+        except ValueError:
+            break
+        if isinstance(item, dict):
+            yield item
+
+
+def safe_name(name: str) -> str:
+    """Имя для файла-соседа (фильтра, журнала): понятное слово и короткий отпечаток исходного."""
+    digest = hashlib.md5(name.encode("utf-8")).hexdigest()[:8]
+    plain = re.sub(r"[^\w-]+", "_", name, flags=re.ASCII).strip("_") or "folder"
+    return f"{plain}-{digest}"
 
 
 def systemctl(*args: str, timeout: float = 15) -> subprocess.CompletedProcess:
